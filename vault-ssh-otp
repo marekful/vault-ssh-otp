@@ -1,0 +1,581 @@
+#!/bin/sh
+#
+# vault-ssh-otp - Obtain and use Hashicorp Vault SSH One-time Passwords
+#
+# Copyright © 2026 Marcell Fulop marekful@protonmail.com
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program; if not, see <http://www.gnu.org/licenses/>.
+# ------------------------------------------------------------------
+
+unset_session() {
+    $PROG_RM -f "$CONFIG_DIR/.token"
+    unset VAULT_TOKEN
+    unset PASSWORD
+}
+
+reset_config() {
+    $PROG_RM -rf "$CONFIG_DIR"
+    unset VAULT_TOKEN
+    unset TOKEN_USERNAME
+    unset PASSWORD
+    unset HOST
+    unset IP_ADDRESS
+    unset IP_USER
+    unset ENGINE_PATH
+    unset ROLE
+}
+
+set_config() {
+    printf "$1" > "$CONFIG_DIR/$2"
+    $PROG_CHMOD go-rw "$CONFIG_DIR/$2"
+}
+
+remove_config() {
+    $PROG_RM -f "$CONFIG_DIR/$1"
+}
+
+# Ask user to enter configuration values
+config() {
+    printf "Enter Vault URL: "
+    read HOST
+    if [ "$HOST" ]; then
+        if [ "$USE_CONFIG_FILES" = "1" ]; then set_config "$HOST" host; fi
+    else
+        printf "Hostname of the Vault server is required, e.g. https://vault.example.net\n"
+        exit 4
+    fi
+
+    printf "Enter mount path [/ssh]: "
+    read ENGINE_PATH
+    if [ -z "$ENGINE_PATH" ]; then
+        ENGINE_PATH=/ssh
+    fi
+    if [ "$USE_CONFIG_FILES" = "1" ]; then set_config "$ENGINE_PATH" path; fi
+
+    printf "Enter role name: "
+    read ROLE
+    if [ "$ROLE" ]; then
+        if [ "$USE_CONFIG_FILES" = "1" ]; then set_config "$ROLE" role; fi
+    else
+        printf "The name of the role defined under the SSH engine is required"
+        exit 4
+    fi
+}
+
+# Ask user to enter login credentials, and attempt to obtain access token
+login() {
+    if ([ "$SCRIPT_MODE" = "0" ] && [ "$PARSE_ARGUMENTS" = "0" ]) || [ -z "$PASSWORD" ]; then
+        printf "Username [$TOKEN_USERNAME]: "
+        read NEW_USERNAME
+    fi
+    if [ "$NEW_USERNAME" ]; then
+        TOKEN_USERNAME="$NEW_USERNAME"
+    fi
+
+    if [ -z "$VAULT_TOKEN" ] && [ -z "$PASSWORD" ]; then
+        $PROG_STTY -echo
+        printf "Password: "
+        read PASSWORD
+        $PROG_STTY echo
+        printf "\n"
+    fi
+
+    local RESPONSE=$($PROG_CURL -s -X POST -d "{\"password\":\"$PASSWORD\"}" $HOST/v1/auth/userpass/login/$TOKEN_USERNAME)
+    local RET=$?
+
+    if [ "$RET" -gt 0 ]; then
+        printf "Login failed: "
+        echo "$RESPONSE" | jq
+        exit 8
+    fi
+
+    VAULT_TOKEN=$(echo "$RESPONSE" | $PROG_JQ -r '.auth | .client_token')
+
+    if [ -z "$VAULT_TOKEN" ] || [ "$VAULT_TOKEN" = "null" ]; then
+        printf "Login failed: "
+        echo "$RESPONSE" | jq
+        exit 8
+    fi
+
+    if [ "$USE_CONFIG_FILES" = "1" ]; then
+        set_config "$VAULT_TOKEN" ".token"
+        set_config "$TOKEN_USERNAME" username
+    fi
+
+    if [ "$SCRIPT_MODE" = "0" ]; then
+        printf "Login OK\n"
+    fi
+}
+
+# Fetch information about the current access token, and renew it if it is past half its TTL
+token_info() {
+    local RESPONSE=$($PROG_CURL -s -H "X-Vault-Token: $VAULT_TOKEN" -X GET "$HOST/v1/auth/token/lookup-self" 2> /dev/null)
+    local RET=$?
+    local SILENT=0
+    local OK=1
+
+    if [ "$1" = "1" ] || [ "$SCRIPT_MODE" = "1" ]; then
+        SILENT=1
+    fi
+
+    if [ "$RET" -gt 0 ]; then
+        if [ "$SILENT" = "0" ]; then printf "Failed to get token info: "; echo "$RESPONSE" | jq; fi
+        if [ "$PARSE_ARGUMENTS" = "0" ] || [ "$DO_SSHPASS" = "1" ]; then unset_session; fi
+        OK=0
+    fi
+
+    T_TTL=$(echo "$RESPONSE" | $PROG_JQ -r '.data | .ttl' 2>/dev/null)
+
+    if [ -z "$T_TTL" ] || [ "$T_TTL" = "null" ]; then
+        if [ "$SILENT" = "0" ]; then printf "Failed to get token info: "; echo "$RESPONSE" | jq; fi
+        if [ "$PARSE_ARGUMENTS" = "0" ] || [ "$DO_SSHPASS" = "1" ]; then unset_session; fi
+        OK=0
+    fi
+
+    if [ "$OK" = "1" ]; then
+        T_EXPIRES_AT=$(echo "$RESPONSE" | $PROG_JQ -r '.data | .expire_time' 2>/dev/null)
+        T_ISSUED_AT=$(echo "$RESPONSE" | $PROG_JQ -r '.data | .issue_time' 2>/dev/null)
+        T_ISSUED_TTL=$(echo "$RESPONSE" | $PROG_JQ -r '.data | .creation_ttl' 2>/dev/null)
+        T_RENEWABLE=$(echo "$RESPONSE" | $PROG_JQ -r '.data | .renewable' 2>/dev/null)
+
+        if [ "$SILENT" = "0" ]; then
+            printf "\n\tIssued at:\t $T_ISSUED_AT\n"
+            printf "\tExpires at:\t $T_EXPIRES_AT (in $T_TTL seconds)\n"
+            printf "\tRenewable:\t $T_RENEWABLE\n\n"
+        fi
+
+        if [ "$T_RENEWABLE" = "true" ]; then
+            T_REMAINING_TTL=$(( $T_ISSUED_TTL - $T_TTL ))
+            T_HALF_TTL=$(( $T_ISSUED_TTL / 2 ))
+
+            if [ "$T_REMAINING_TTL" -gt "$T_HALF_TTL" ] ; then
+                if [ "$SILENT" = "0" ]; then printf "Renewing token..."; fi
+                renew_token
+                if [ "$SILENT" = "0" ]; then printf "OK\n"; fi
+            fi
+        fi
+    fi
+}
+
+renew_token() {
+    local RESPONSE=$($PROG_CURL -s -H "X-Vault-Token: $VAULT_TOKEN" -X POST "$HOST/v1/auth/token/renew-self" 2> /dev/null)
+    local RET=$?
+
+    if [ "$RET" -gt 0 ]; then
+        printf "\nFailed to renew token: "
+        echo "$RESPONSE" | jq
+        exit 16
+    fi
+
+    local NEW_TOKEN=$(echo "$RESPONSE" | $PROG_JQ -r '.auth | .client_token' 2>/dev/null)
+
+    if [ -z "$NEW_TOKEN" ] || [ "$NEW_TOKEN" = "null" ]; then
+        printf "\nFailed to renew token: "
+        echo "$RESPONSE" | jq
+        exit 18
+    fi
+
+    VAULT_TOKEN="$NEW_TOKEN"
+    if [ "$USE_CONFIG_FILES" = "1" ]; then set_config "$VAULT_TOKEN" ".token"; fi
+}
+
+revoke_token() {
+    local RESPONSE=$($PROG_CURL -s -H "X-Vault-Token: $VAULT_TOKEN" -X POST "$HOST/v1/auth/token/revoke-self" 2> /dev/null)
+    local RET=$?
+
+    if [ "$RET" -gt 0 ]; then
+        printf "\nFailed to revoke token: "
+        echo "$RESPONSE" | jq
+        exit 22
+    fi
+
+    unset VAULT_TOKEN
+    remove_config ".token"
+
+    if [ "$SCRIPT_MODE" = "0" ]; then printf "Logout OK\n"; fi
+}
+
+# Ask user to enter IP address and/or username according to configuration and arguments
+# then request the configured OTP endpoint
+get_otp() {
+    if [ -z "$IP_ADDRESS" ] || [ "$ASK_IP" = "1" ]; then
+        printf "Enter IP address [$IP_ADDRESS]: "
+        read NEW_IP_ADDRESS
+    fi
+    if [ "$NEW_IP_ADDRESS" ]; then
+        IP_ADDRESS="$NEW_IP_ADDRESS"
+    fi
+
+    if [ "$ASK_USER" = "1" ]; then
+        printf "Enter username [$IP_USER]: "
+        read NEW_IP_USER
+    fi
+    if [ "$NEW_IP_USER" ]; then
+        IP_USER="$NEW_IP_USER"
+    fi
+
+    if [ -z $IP_USER ]; then
+        local PAYLOAD="{\"ip\": \"$IP_ADDRESS\"}"
+    else
+        local PAYLOAD="{\"ip\": \"$IP_ADDRESS\", \"username\": \"$IP_USER\"}"
+    fi
+
+    local RESPONSE=$($PROG_CURL -s -H "X-Vault-Token: $VAULT_TOKEN" -X POST -d "$PAYLOAD" "$HOST/v1$ENGINE_PATH/creds/$ROLE" 2> /dev/null)
+    local RET=$?
+
+    if [ "$RET" -gt 0 ]; then
+        printf "Failed to get OTP: "
+        echo "$RESPONSE" | jq 2>/dev/null
+        exit 8
+    fi
+
+    OTP=$(echo $RESPONSE | $PROG_JQ -r '.data | .key' 2>/dev/null)
+    DURATION=$(echo $RESPONSE | $PROG_JQ -r '.lease_duration' 2>/dev/null)
+    IP_USER=$(echo $RESPONSE | $PROG_JQ -r '.data | .username' 2>/dev/null)
+
+    if [ -z "$OTP" ] || [ "$OTP" = "null" ]; then
+        printf "Failed to get OTP: "
+        echo "$RESPONSE" | jq 2>/dev/null
+        exit 12
+    fi
+
+    if [ "$USE_CONFIG_FILES" = "1" ]; then set_config "$IP_ADDRESS" ip; fi
+    if [ "$USE_CONFIG_FILES" = "1" ]; then set_config "$IP_USER" user; fi
+}
+
+which which 2>&1 >/dev/null && which echo 2>&1 >/dev/null
+if [ "$?" -gt "0" ]; then
+    "Incompatible shell."
+    exit 1
+fi
+
+CONFIG_DIR=~/.config/vault-ssh-otp
+PROG_CURL=$(which curl 2> /dev/null)
+PROG_JQ=$(which jq 2> /dev/null)
+PROG_CHMOD=$(which chmod 2> /dev/null)
+PROG_STTY=$(which stty 2> /dev/null)
+PROG_MKDIR=$(which mkdir 2> /dev/null)
+PROG_RM=$(which rm 2> /dev/null)
+PROG_CUT=$(which cut 2> /dev/null)
+PROG_XCLIP=$(which xclip 2> /dev/null)
+PROG_SSHPASS=$(which sshpass 2> /dev/null)
+
+ASK_IP=1
+ASK_USER=0
+GET_TOKEN_INFO=0
+GET_ACCESS_TOKEN=0
+COPY_TO_CLIPBOARD=0
+SCRIPT_MODE=0
+PARSE_ARGUMENTS=0
+PARSE_SSH_HOST=0
+USE_CONFIG_FILES=1
+DO_LOGOUT=0
+DO_SSHPASS=0
+CONFIG_ONLY=0
+
+# Exit early for missing dependencies
+if [ -z "$PROG_CURL" ] || [ -z "$PROG_JQ" ]; then
+    printf "Please install curl and jq to use this script.\n"
+    exit 2
+fi
+if [ -z "$PROG_STTY" ] || [ -z "$PROG_CHMOD" ] || [ -z "$PROG_MKDIR" ] || [ -z "$PROG_RM" ] || [ -z "$PROG_CUT" ]; then
+    printf "Program stty, chmod, mkdir, rm or cut not found.\n"
+    exit 2
+fi
+
+# Parse and process command line switches
+for arg in $@; do
+    case $arg in
+        -i | --no-ip-prompt)
+            ASK_IP=0
+            ;;
+        -u | --username-prompt)
+            ASK_USER=1
+            ;;
+        -ip=*)
+            val=$(echo "$arg" | cut -c 5- 2>/dev/null)
+            IP_ADDRESS="$val"
+            ASK_IP=0
+            ;;
+        --otp_ip=*)
+            val=$(echo "$arg" | cut -c 10- 2>/dev/null)
+            IP_ADDRESS="$val"
+            ASK_IP=0
+            ;;
+        -user=*)
+            val=$(echo "$arg" | cut -c 7- 2>/dev/null)
+            IP_USER="$val"
+            ASK_USER=0
+            ;;
+        --otp_username=*)
+            val=$(echo "$arg" | cut -c 16- 2>/dev/null)
+            IP_USER="$val"
+            ASK_USER=0
+            ;;
+        -f=*)
+            val=$(echo "$arg" | cut -c 4- 2>/dev/null)
+            CONFIG_DIR="$val"
+            ;;
+        -f=* | --config-dir=*)
+            dir=$(echo "$arg" | cut -c 14- 2>/dev/null)
+            CONFIG_DIR="$dir"
+            ;;
+        -r | --remove-config)
+            reset_config
+            exit 0
+            ;;
+        -x | --unset-session)
+            unset_session
+            exit 0
+            ;;
+        -d | --logout)
+            DO_LOGOUT=1
+            ;;
+        -t | --token-info)
+            GET_TOKEN_INFO=1
+            ;;
+        -a | --access-token)
+            GET_ACCESS_TOKEN=1
+            ;;
+        -c | --copy)
+            COPY_TO_CLIPBOARD=1
+            ;;
+        -s | --script)
+            SCRIPT_MODE=1
+            ;;
+        -e | --parse-args)
+            PARSE_ARGUMENTS=1
+            ;;
+        -m | --memory)
+            USE_CONFIG_FILES=0
+            ;;
+        -p | --sshpass)
+            DO_SSHPASS=1
+            PARSE_SSH_HOST=1
+            ;;
+        -n | --config-only | --no-otp)
+            CONFIG_ONLY=1
+            ;;
+        -*)
+            ;;
+    esac
+done
+
+# Validte command line switches
+if [ "$USE_CONFIG_FILES" = "0" ] && [ "$PARSE_ARGUMENTS" = "0" ] && [ "$PARSE_SSH_HOST" = "0" ]; then
+    printf "Memory mode (-m, --memory) requires -e, --parse-arguments or -p, --sshpass\n"
+    exit 128
+fi
+if [ "$CONFIG_ONLY" = "1" ] && [ "$PARSE_ARGUMENTS" = "0" ]; then
+    printf "Configuration only mode (-n, --config-only, --no-otp) requires -e, --parse-arguments\n"
+    exit 128
+fi
+if [ "$CONFIG_ONLY" = "1" ] && [ "$USE_CONFIG_FILES" = "0" ]; then
+    printf "Configuration only mode (-n, --config-only, --no-otp) cannot be used with memory mode (-m, --memory)\n"
+    exit 128
+fi
+
+# Create config directory if need to
+if [ "$USE_CONFIG_FILES" = "1" ] && [ "$GET_TOKEN_INFO" = "0" ] && [ "$DO_LOGOUT" = "0" ]; then
+    if [ -f "$CONFIG_DIR" ];then
+        printf "The specified configuration directory is a file.\n"
+        exit 128
+    fi
+    if [ ! -d "$CONFIG_DIR" ] && [ ! -w $(dirname "$CONFIG_DIR") ]; then
+        printf "Cannot create configuration directory at $CONFIG_DIR.\n"
+        exit 128
+    fi
+    if [ -d "$CONFIG_DIR" ] && [ ! -w "$CONFIG_DIR" ]; then
+        printf "Existing configuration directory is not writeable at $CONFIG_DIR.\n"
+        exit 128
+    fi
+    "$PROG_MKDIR" -p "$CONFIG_DIR"
+fi
+
+ # Parse and process configuration from command line
+if [ "$PARSE_ARGUMENTS" = "1" ] || [ "$PARSE_SSH_HOST" = "1" ]; then
+    for arg in $@; do
+        case $arg in
+            -p | --sshpass | -e | --config-dir | -i | --no-ip-prompt | -u | --user-prompt | -ip=* | --otp_ip=* | -user=* | --otp_username=* | -f=* | --config-dir=* | -r | --remove-config | -x | --unset-session | -d | --logout | -t | --token-info | -a | --access-token | -c | --copy | -s | --script-mode | -m | --memory | -e | --parse-args)
+                ;;
+            *=*)
+                key=$(printf "$arg" | cut -d "=" -f 1 2>/dev/null)
+                val=$(printf "$arg" | cut -d "=" -f 2 2>/dev/null)
+                if [ "$key" = "host" ]; then
+                    HOST="$val"
+                    if [ $USE_CONFIG_FILES = "1" ]; then set_config "$val" host; fi
+                elif [ "$key" = "path" ]; then
+                    ENGINE_PATH="$val"
+                    if [ $USE_CONFIG_FILES = "1" ]; then set_config "$val" path; fi
+                elif [ "$key" = "role" ]; then
+                    ROLE="$val"
+                    if [ $USE_CONFIG_FILES = "1" ]; then set_config "$val" role; fi
+                elif [ "$key" = "otp_username" ]; then
+                    IP_USER="$val"
+                    if [ $USE_CONFIG_FILES = "1" ]; then set_config "$val" user; fi
+                elif [ "$key" = "otp_ip" ]; then
+                    IP_ADDRESS="$val"
+                    if [ $USE_CONFIG_FILES = "1" ]; then set_config "$val" ip; fi
+                elif [ "$key" = "username" ]; then
+                    TOKEN_USERNAME="$val"
+                    if [ $USE_CONFIG_FILES = "1" ]; then set_config "$val" username; fi
+                elif [ "$key" = "password" ]; then
+                    PASSWORD="$val"
+                elif [ "$key" = "token" ]; then
+                    VAULT_TOKEN="$val"
+                    if [ $USE_CONFIG_FILES = "1" ]; then set_config "$val" ".token"; fi
+                fi
+                ;;
+            -* | *)
+                if [ -z "$SSH_HOST" ]; then
+                    SSH_HOST="$arg"
+                elif [ -z "$SSH_ARGS" ]; then
+                    SSH_ARGS="$arg"
+                else
+                    SSH_ARGS="$SSH_ARGS $arg"
+                fi
+        esac
+    done
+fi
+
+if [ "$CONFIG_ONLY" = "1" ]; then
+    exit 0
+fi
+
+# Validate command line keyword arguments
+if [ "$PARSE_ARGUMENTS" = "1" ]; then
+    if [ -z "$HOST" ]; then
+        printf "Keyword argument 'host' is required, e.g. host=https://vault.example.com\n"
+        exit 129
+    fi
+    if [ -z "$ENGINE_PATH" ]; then
+        printf "Keyword argument 'path' is required, e.g. path=/ssh\n"
+        exit 129
+    fi
+    if [ -z "$ROLE" ]; then
+        printf "Keyword argument 'role' is required, e.g. role=ssh-otp-role\n"
+        exit 129
+    fi
+    if [ -z "$IP_ADDRESS" ]; then
+        printf "Keyword argument 'otp_ip' is required, e.g. otp_ip=10.0.0.25\n"
+        exit 129
+    fi
+    if [ -z "$PASSWORD" ] && [ -z "$VAULT_TOKEN" ]; then
+        printf "Keyword argument 'token' or 'username' and 'password' is required, e.g. username=otpuser password=s3cr3t! OR token=hvs.ABC...\n"
+        exit 129
+    fi
+    if [ -z "$PASSWORD" ] && [ -z "$TOKEN_USERNAME" ] && [ -z "$VAULT_TOKEN" ]; then
+        printf "Keyword argument 'username' and 'password' is required, e.g. username=otpuser password=s3cr3t!\n"
+        exit 129
+    fi
+
+    if [ "$IP_ADDRESS" ]; then
+        ASK_IP=0
+    fi
+fi
+
+# Read existing config from disk
+if [ "$USE_CONFIG_FILES" = "1" ] && [ "$PARSE_ARGUMENTS" = "0" ]; then
+    if [ -f "$CONFIG_DIR/.token" ]; then
+        VAULT_TOKEN=$(cat "$CONFIG_DIR/.token")
+    fi
+    if [ -f "$CONFIG_DIR/username" ]; then
+        TOKEN_USERNAME=$(cat "$CONFIG_DIR/username")
+    fi
+    if [ -z "$IP_ADDRESS" ] && [ -f "$CONFIG_DIR/ip" ]; then
+        IP_ADDRESS=$(cat "$CONFIG_DIR/ip")
+    fi
+    if [ -z "$IP_USER" ] && [ -f "$CONFIG_DIR/user" ]; then
+        IP_USER=$(cat "$CONFIG_DIR/user")
+    fi
+    if [ -f "$CONFIG_DIR/host" ]; then
+        HOST=$(cat "$CONFIG_DIR/host")
+    fi
+    if [ -f "$CONFIG_DIR/path" ]; then
+        ENGINE_PATH=$(cat "$CONFIG_DIR/path")
+    fi
+    if [ -f "$CONFIG_DIR/role" ]; then
+        ROLE=$(cat "$CONFIG_DIR/role")
+    fi
+fi
+
+# Renew token past half its TTL, or reset session if token is expired
+if [ "$PARSE_ARGUMENTS" = "0" ]; then
+    token_info 1
+fi
+
+# Logout and exit when invoked with -d
+if [ "$DO_LOGOUT" = "1" ]; then
+    revoke_token
+    exit 0
+fi
+
+# Print token info and exit when invoked with -t
+if [ "$GET_TOKEN_INFO" = "1" ]; then
+    token_info
+    exit 0
+fi
+
+# Execute interactive configuration if needed
+if [ -z "$HOST" ] || [ -z "$ENGINE_PATH" ] || [ -z "$ROLE" ]; then
+    config
+fi
+
+# Execute interactive login if needed
+if [ "$VAULT_TOKEN" = "null" ] || [ -z "$VAULT_TOKEN" ]; then
+    login
+fi
+
+# Print token info and exit when invoked with -t
+if [ "$GET_ACCESS_TOKEN" = "1" ]; then
+    printf "$VAULT_TOKEN\n"
+    exit 0
+fi
+
+# Attempt to fetch an OTP
+get_otp
+
+# Attempt SSH connection when invoked with -p
+if [ "$DO_SSHPASS" = "1" ]; then
+    if [ -z "$PROG_SSHPASS" ]; then
+        printf "Warning: sshpass requested but executable not found.\n";
+        exit 29;
+    fi
+    if [ -z "$SSH_HOST" ]; then
+        printf "Warning: sshpass requested but SSH host not specified.\n";
+        exit 27;
+    fi
+    "$PROG_SSHPASS" -p "$OTP" ssh -l "$IP_USER" "$SSH_HOST" "$SSH_ARGS"
+    exit 0
+fi
+
+# Copy OTP to clipboard if we can and exit when invoked with -c
+if [ "$PROG_XCLIP" ] && [ "$COPY_TO_CLIPBOARD" = "1" ]; then
+    printf "$OTP" | xclip -selection clipboard -in &>/dev/null && printf "OTP copied to clipboard\n"
+    if [ "$?" = "0" ]; then
+        exit 0
+    fi
+fi
+
+# Print just the OTP
+if [ "$SCRIPT_MODE" = "1" ]; then
+    printf "$OTP"
+    exit 0
+fi
+
+# Print formatted result
+printf "\n\tIP address:\t $IP_ADDRESS\n"
+printf "\tUsername:\t $IP_USER\n"
+printf "\tExpires in:\t $DURATION seconds\n"
+printf "\n\tOTP:\t\t $OTP\n\n"

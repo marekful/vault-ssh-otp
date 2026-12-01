@@ -1,0 +1,145 @@
+'\" t
+.\"     Title: Vault SSH OTP helper
+.\"    Author: [FIXME: author] [see http://www.docbook.org/tdg5/en/html/author]
+.\" Generator: DocBook XSL Stylesheets vsnapshot <http://docbook.sf.net/>
+.\"      Date: 29/11/2026
+.\"    Manual: Vault SSH OTP helper Manual
+.\"    Source: vault-ssh-otp 1.0.0
+.\"  Language: English
+.\"
+.TH "VAULT-SSH-OTP" "1" "29/11/2026" "Vault SSH OTP Helper 1\&.0\&.0" "Vault SSH OTP Helper Manual"
+.\" -----------------------------------------------------------------
+.\" * Define some portability stuff
+.\" -----------------------------------------------------------------
+.\" ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+.\" http://bugs.debian.org/507673
+.\" http://lists.gnu.org/archive/html/groff/2009-02/msg00013.html
+.\" ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+.ie \n(.g .ds Aq \(aq
+.el       .ds Aq '
+.\" -----------------------------------------------------------------
+.\" * set default formatting
+.\" -----------------------------------------------------------------
+.\" disable hyphenation
+.nh
+.\" disable justification (adjust text to left margin only)
+.ad l
+.\" -----------------------------------------------------------------
+.\" * MAIN CONTENT STARTS HERE *
+.\" -----------------------------------------------------------------
+.SH NAME
+vault-ssh-otp \- Obtain and use SSH One-Time Passwords issued by Hashicorp Vault.
+.SH SNOPSIS
+.B vault-ssh-otp [\fB\-i\fR | \fB--no-ip-prompt\fR] [\fB-u\fR | \fB--user-prompt\fR] [\fB-p\fR | \fB--sshpass\fR]
+        [\fB-f\fR=<path> | \fB--config-dir\fR=<path>] [\fBr\fR | \fB--remove-config\fR] [\fB-x\fR | \fB--unset-session\fR]
+        [\fB-d\fR | \fB--logout\fR] [\fB-t\fR | \fB--token-info\fR] [\fB-c\fR | \fB--copy\fR] [\fB-s\fR | \fB--script-mode\fR]
+        [\fB-m\fR | \fB--memory\fR] [\fB-e\fR | \fB--parse-args\fR] [\fB-n\fR | \fB--config-ony\fR | \fB--no-otp\fR]
+        [<key>=<value> <key>=<value> ...]
+        [<ssh-host> [<ssh-command>]]
+.SH DESCRIPTION
+In its most basic form without any command line arguments, \fBvault-ssh-otp\fR
+will ask the user to enter each configuration value via the terminal,
+and store the configuration (except the password) at the default location
+(~/.config/vault-ssh-otp).
+.sp
+Following successful configuration, the session token is reused and renewed
+during subsequent OTP requests until its explicit maximum TTL allows.
+.sp
+It can also be used fully non-interactively, configured via the command line
+or configured via files, to login or to execute commands on the remote host,
+optionally without storing or reading anything from disk,
+and some combination of these.
+.SH OPTIONS
+.TP
+.BR \-i ", " \-\-no\-ip\-prompt
+When an OTP IP address has already been given in the session, reuse it without
+prompting for IP address.
+.TP
+.BR \-u ", " \-\-username\-prompt
+By default, the OTP username prompt will not be presented to the user, resulting in
+the policy default username being assigned to the generated OTP. Use this switch
+to enter a different username in interactive mode.
+.TP
+.BR \-ip=<ip-address> ", " \-\-otp\-ip=<ip-address>
+Provide the IP address for the next OTP. This can be used in interactive mode to skip
+the IP address prompt.
+.TP
+.BR \-user=<username> ", " \-\-otp\-username=<username>
+Provide the username for the next OTP. This can be used in interactive mode to skip
+the username prompt.
+.TP
+.BR \-f=<path> ", " \-\-config\-dir=<path>
+Override the default configuration directory location. If \fIpath\fR doesn't exist,
+a directory will be created, or it can point to an existing directory.
+.TP
+.BR \-r ", " \-\-remove\-config
+Delete the configuration directory, and exit. Use in combination with
+-f=<path> (--config-dir=<path>) to remove a non default configuration directory.
+.TP
+.BR \-e ", " \-\-parse\-args
+Parse configuration values from command line keyword arguments. When this option is specified,
+configuration is expected as space separated key-value pairs in the form of <key>=<value> <key>=<value> etc.
+.sp
+If the value contains any special characters or spaces, quote the whole key-value pair
+not just the value, e.g. "password=$Tr0ng!".
+.sp
+Mandatory keyword arguments
+    \fIhost\fR, \fIpath\fR, \fIrole\fR, \fIotp_ip\fR AND
+      \fIusername\fR, \fIpassword\fR
+      OR
+      \fItoken\fR
+.sp
+Optional keyword argument
+    \fIotp_username\fR
+.sp
+When \fIotp_username\fR is not provided, the previously configured value will be used if exists,
+or the policy default otherwise.
+.TP
+.BR \-m ", " \-\-memory
+Do not use the disk at all for storing or reading configuration. Use in combination with -e (--parse-args)
+to keep everything in memory, and discard once the script finished.
+.TP
+.BR \-n ", " \-\-no\-otp ", " \-\-config\-only
+Store configuration on disk, and exit. Don't attempt OTP request. Use in combination with -e (--parse-args).
+.TP
+.BR \-t ", " \-\-token\-info
+Print information about the current access token.
+.TP
+.BR \-a ", " \-\-access\-token
+Print the current access token, and exit. This will run in script mode, and can be used
+to save an access token, and execute commands on many hosts, e.g.
+.TP
+.BR \-x ", " \-\-unset\-session
+Delete the locally held access token keeping all other configuration, and exit.
+.TP
+.BR \-d ", " \-\-logout
+Send a revoke token request, and exit.
+.TP
+.BR \-c ", " \-\-copy
+Do not print the obtained OTP just copy to clipboard. `xclip` is required to use this feature.
+.TP
+.BR \-s ", " \-\-script\-mode
+Do not print anything except the OTP, or the result of <ssh-command>. Useful to save OTP in variable
+or pipe to other command. Errors will still be printed to stdin when exits with non-zero return code.
+.TP
+.BR \-p ", " \-\-sshpass
+Get an OTP, and automatically login to a host. When using this option, the SSH host must be specified
+on the command line. This can be used in interactive mode, e.g. with a valid session on disk
+.sp
+    $ vault-ssh-otp -i -p ssh-host.example.com
+.sp
+or in non-interactive mode when passing configuration on the command line, e.g.
+.sp
+    $ vault-ssh-otp -e -p host= path= role= ... ssh-host.example.com
+.sp
+A command argument can be appended after the hostname, e.g.
+.sp
+    $ vault-ssh-otp -i -p ssh-host.example.com ls -la /home
+.sp
+This option requires the `sshpass` program to be installed.
+.SH COPYRIGHT
+Copyright © 2026 Marcell Fülöp.
+.sp
+License GPLv3+: GNU General Public License version 3 or, at your option, any later version.
+.sp
+This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation; either version 3 of the License, or (at your option) any later version.
